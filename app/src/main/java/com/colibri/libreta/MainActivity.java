@@ -5,16 +5,20 @@ import android.app.AlertDialog;
 import android.content.ContentResolver;
 import android.content.Intent;
 import android.content.SharedPreferences;
+import android.content.UriPermission;
 import android.database.Cursor;
 import android.graphics.Color;
 import android.graphics.Typeface;
 import android.net.Uri;
 import android.os.Bundle;
+import android.provider.DocumentsContract;
 import android.provider.OpenableColumns;
 import android.text.Editable;
 import android.text.InputType;
 import android.text.Spanned;
+import android.text.TextUtils;
 import android.text.TextWatcher;
+import android.text.format.DateFormat;
 import android.text.style.BackgroundColorSpan;
 import android.util.TypedValue;
 import android.view.Gravity;
@@ -22,12 +26,15 @@ import android.view.KeyEvent;
 import android.view.Menu;
 import android.view.MenuItem;
 import android.view.View;
+import android.view.ViewGroup;
 import android.view.inputmethod.EditorInfo;
 import android.view.inputmethod.InputMethodManager;
 import android.webkit.MimeTypeMap;
+import android.widget.BaseAdapter;
 import android.widget.Button;
 import android.widget.EditText;
 import android.widget.LinearLayout;
+import android.widget.ListView;
 import android.widget.TextView;
 import android.widget.Toast;
 
@@ -41,8 +48,12 @@ import java.nio.charset.CodingErrorAction;
 import java.nio.charset.StandardCharsets;
 import java.util.ArrayDeque;
 import java.util.ArrayList;
+import java.util.Arrays;
+import java.util.Collections;
+import java.util.HashSet;
 import java.util.List;
 import java.util.Locale;
+import java.util.Set;
 import java.util.regex.Matcher;
 import java.util.regex.Pattern;
 
@@ -50,24 +61,52 @@ public class MainActivity extends Activity {
 
     private static final int REQ_ABRIR = 1;
     private static final int REQ_GUARDAR_COMO = 2;
+    private static final int REQ_CARPETA = 3;
     private static final int LIMITE_AVISO = 5 * 1024 * 1024;     // 5 MB: pregunta antes de abrir
     private static final int LIMITE_MAX = 30 * 1024 * 1024;      // 30 MB: no abre
 
     private static final int M_DESHACER = 1, M_REHACER = 2, M_BUSCAR = 3, M_NUEVO = 4, M_ABRIR = 5,
-            M_GUARDAR = 6, M_GUARDAR_COMO = 7, M_LETRA_MAS = 8, M_LETRA_MENOS = 9, M_MONO = 10;
+            M_GUARDAR = 6, M_GUARDAR_COMO = 7, M_LETRA_MAS = 8, M_LETRA_MENOS = 9, M_MONO = 10,
+            M_EXPLORADOR = 11, M_CODIF = 12, M_SALTOS = 13,
+            M_CARPETA = 20, M_NUEVO_AQUI = 21, M_TODOS = 22, M_ACTUALIZAR = 23, M_IR_EDITOR = 24;
 
+    private static final String PROVEEDOR = "com.android.externalstorage.documents";
+
+    // Extensiones que se consideran texto en el explorador
+    private static final Set<String> EXT_TEXTO = new HashSet<>(Arrays.asList(
+            "txt", "text", "md", "markdown", "log", "csv", "tsv", "json", "xml", "html", "htm",
+            "ini", "cfg", "conf", "config", "yaml", "yml", "toml", "properties", "prop", "env",
+            "sh", "bat", "cmd", "ps1", "py", "java", "kt", "kts", "gradle", "js", "ts", "css",
+            "sql", "c", "h", "cpp", "hpp", "cs", "php", "rb", "go", "rs", "lua", "srt", "sub",
+            "vtt", "nfo", "diz", "reg", "inf", "lst", "m3u", "m3u8", "gpx", "kml", "svg", "tex", "rtf"));
+
+    private static final String[] NOMBRES_CODIF = {
+            "UTF-8", "UTF-8 con BOM", "UTF-16 LE (Windows Unicode)", "UTF-16 BE", "Windows-1252 (ANSI)"};
+    private static final String[] NOMBRES_SALTOS = {
+            "Windows (CRLF)", "Linux / Android / macOS / iOS (LF)", "Mac antiguo (CR)"};
+    private static final String[] VALORES_SALTOS = {"\r\n", "\n", "\r"};
+
+    private SharedPreferences prefs;
+
+    // Vistas
+    private LinearLayout vistaEditor, vistaExplorador;
     private EditText editor;
     private LinearLayout barraBuscar;
     private EditText campoBuscar;
-    private TextView contador;
-    private SharedPreferences prefs;
+    private TextView contador, estado;
+    private TextView rutaTxt, vacioTxt;
+    private Button botonAcceso;
+    private final Adaptador adaptador = new Adaptador();
+    private boolean enExplorador = false;
+    private boolean abiertoDesdeFuera = false;
 
     // Archivo actual
     private Uri uri;
     private String nombre = "Sin título";
     private Charset charset = StandardCharsets.UTF_8;
     private byte[] bom = new byte[0];
-    private boolean finDeLineaWindows = false;
+    private String saltos = "\n";
+    private byte[] bytesOriginales;
     private boolean modificado = false;
     private Runnable despuesDeGuardar;
 
@@ -85,6 +124,15 @@ public class MainActivity extends Activity {
     // Búsqueda
     private final BackgroundColorSpan resaltado = new BackgroundColorSpan(0xFFB07B00);
 
+    // Explorador
+    private static class Item {
+        String id, nombre, mime; long tam, fecha; boolean carpeta, subir;
+    }
+    private Uri raiz;                                        // carpeta con permiso (árbol)
+    private final ArrayList<String[]> ruta = new ArrayList<>();   // {docId, nombre}
+    private List<Item> items = new ArrayList<>();
+    private int generacion = 0;
+
     @Override
     protected void onCreate(Bundle savedInstanceState) {
         super.onCreate(savedInstanceState);
@@ -93,22 +141,37 @@ public class MainActivity extends Activity {
         getWindow().setNavigationBarColor(0xFF121212);
         construirPantalla();
         aplicarLetra();
-        actualizarTitulo();
-        if (savedInstanceState == null) manejarIntent(getIntent());
+        actualizarEstado();
+        if (savedInstanceState == null) {
+            Intent i = getIntent();
+            if (i != null && i.getData() != null) {
+                mostrarEditor();
+                manejarIntent(i);
+            } else {
+                mostrarExplorador();
+            }
+        } else {
+            mostrarEditor();
+        }
     }
 
-    // ---------------- Pantalla ----------------
+    // =====================================================================
+    // Pantalla
+    // =====================================================================
 
     private int dp(int v) {
         return (int) TypedValue.applyDimension(TypedValue.COMPLEX_UNIT_DIP, v, getResources().getDisplayMetrics());
     }
 
     private void construirPantalla() {
-        LinearLayout raiz = new LinearLayout(this);
-        raiz.setOrientation(LinearLayout.VERTICAL);
-        raiz.setBackgroundColor(0xFF121212);
+        LinearLayout raizVista = new LinearLayout(this);
+        raizVista.setOrientation(LinearLayout.VERTICAL);
+        raizVista.setBackgroundColor(0xFF121212);
 
-        // Barra de búsqueda (oculta al inicio)
+        // ---------- Editor ----------
+        vistaEditor = new LinearLayout(this);
+        vistaEditor.setOrientation(LinearLayout.VERTICAL);
+
         barraBuscar = new LinearLayout(this);
         barraBuscar.setOrientation(LinearLayout.HORIZONTAL);
         barraBuscar.setGravity(Gravity.CENTER_VERTICAL);
@@ -137,15 +200,12 @@ public class MainActivity extends Activity {
         contador.setTextColor(0xFFB0BEC5);
         contador.setPadding(dp(6), 0, dp(6), 0);
         barraBuscar.addView(contador);
-
         barraBuscar.addView(botonChico("▲", v -> buscar(false)));
         barraBuscar.addView(botonChico("▼", v -> buscar(true)));
         barraBuscar.addView(botonChico("✕", v -> cerrarBusqueda()));
-
-        raiz.addView(barraBuscar, new LinearLayout.LayoutParams(
+        vistaEditor.addView(barraBuscar, new LinearLayout.LayoutParams(
                 LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT));
 
-        // Editor
         editor = new EditText(this);
         editor.setGravity(Gravity.TOP | Gravity.START);
         editor.setBackgroundColor(0xFF121212);
@@ -157,10 +217,59 @@ public class MainActivity extends Activity {
         editor.setHorizontallyScrolling(false);   // ajuste de línea
         editor.setVerticalScrollBarEnabled(true);
         editor.addTextChangedListener(vigilante);
-        raiz.addView(editor, new LinearLayout.LayoutParams(
-                LinearLayout.LayoutParams.MATCH_PARENT, 0, 1));
+        vistaEditor.addView(editor, new LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, 0, 1));
 
-        setContentView(raiz);
+        estado = new TextView(this);
+        estado.setTextColor(0xFF90A4AE);
+        estado.setTextSize(TypedValue.COMPLEX_UNIT_SP, 12);
+        estado.setBackgroundColor(0xFF1A2226);
+        estado.setPadding(dp(10), dp(3), dp(10), dp(3));
+        estado.setOnClickListener(v -> elegirCodificacion());
+        vistaEditor.addView(estado);
+
+        raizVista.addView(vistaEditor, new LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, 0, 1));
+
+        // ---------- Explorador ----------
+        vistaExplorador = new LinearLayout(this);
+        vistaExplorador.setOrientation(LinearLayout.VERTICAL);
+        vistaExplorador.setVisibility(View.GONE);
+
+        rutaTxt = new TextView(this);
+        rutaTxt.setTextColor(0xFFFFCA28);
+        rutaTxt.setTextSize(TypedValue.COMPLEX_UNIT_SP, 13);
+        rutaTxt.setBackgroundColor(0xFF1E272C);
+        rutaTxt.setPadding(dp(12), dp(8), dp(12), dp(8));
+        rutaTxt.setSingleLine(true);
+        rutaTxt.setEllipsize(TextUtils.TruncateAt.START);
+        rutaTxt.setOnClickListener(v -> selectorCarpetas());
+        vistaExplorador.addView(rutaTxt, new LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT));
+
+        vacioTxt = new TextView(this);
+        vacioTxt.setTextColor(0xFFB0BEC5);
+        vacioTxt.setGravity(Gravity.CENTER);
+        vacioTxt.setPadding(dp(24), dp(32), dp(24), dp(12));
+        vacioTxt.setVisibility(View.GONE);
+        vistaExplorador.addView(vacioTxt);
+
+        botonAcceso = new Button(this);
+        botonAcceso.setText("Dar acceso a Documents");
+        botonAcceso.setVisibility(View.GONE);
+        botonAcceso.setOnClickListener(v -> pedirCarpeta(true));
+        LinearLayout.LayoutParams lpBoton = new LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.WRAP_CONTENT, LinearLayout.LayoutParams.WRAP_CONTENT);
+        lpBoton.gravity = Gravity.CENTER_HORIZONTAL;
+        vistaExplorador.addView(botonAcceso, lpBoton);
+
+        ListView lista = new ListView(this);
+        lista.setAdapter(adaptador);
+        lista.setDivider(null);
+        lista.setOnItemClickListener((p, v, pos, id) -> tocarItem(items.get(pos)));
+        vistaExplorador.addView(lista, new LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, 0, 1));
+
+        raizVista.addView(vistaExplorador, new LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, 0, 1));
+
+        setContentView(raizVista);
     }
 
     private Button botonChico(String texto, View.OnClickListener l) {
@@ -186,11 +295,16 @@ public class MainActivity extends Activity {
         if (tam > 48f) tam = 48f;
         prefs.edit().putFloat("letra", tam).apply();
         aplicarLetra();
-        Toast.makeText(this, "Tamaño de letra: " + (int) tam, Toast.LENGTH_SHORT).show();
+        aviso("Tamaño de letra: " + (int) tam);
     }
 
     private void actualizarTitulo() {
-        if (getActionBar() != null) getActionBar().setTitle((modificado ? "• " : "") + nombre);
+        if (getActionBar() == null) return;
+        getActionBar().setTitle(enExplorador ? "Libreta" : (modificado ? "• " : "") + nombre);
+    }
+
+    private void actualizarEstado() {
+        estado.setText(NOMBRES_CODIF[indiceCodificacion()] + "  ·  " + NOMBRES_SALTOS[indiceSaltos()]);
     }
 
     private void marcarModificado() {
@@ -199,27 +313,72 @@ public class MainActivity extends Activity {
 
     private void aviso(String t) { Toast.makeText(this, t, Toast.LENGTH_SHORT).show(); }
 
-    // ---------------- Menú ----------------
+    private void ocultarTeclado() {
+        InputMethodManager imm = (InputMethodManager) getSystemService(INPUT_METHOD_SERVICE);
+        if (imm != null) imm.hideSoftInputFromWindow(editor.getWindowToken(), 0);
+    }
+
+    private void mostrarEditor() {
+        enExplorador = false;
+        vistaExplorador.setVisibility(View.GONE);
+        vistaEditor.setVisibility(View.VISIBLE);
+        actualizarTitulo();
+        invalidateOptionsMenu();
+    }
+
+    private void mostrarExplorador() {
+        if (barraBuscar.getVisibility() == View.VISIBLE) cerrarBusqueda();
+        ocultarTeclado();
+        enExplorador = true;
+        vistaEditor.setVisibility(View.GONE);
+        vistaExplorador.setVisibility(View.VISIBLE);
+        actualizarTitulo();
+        invalidateOptionsMenu();
+        if (raiz == null || !tienePermiso(raiz)) {
+            raiz = null;
+            String guardada = prefs.getString("carpeta_actual", null);
+            if (guardada != null && tienePermiso(Uri.parse(guardada))) {
+                abrirRaiz(Uri.parse(guardada));
+                return;
+            }
+            List<Uri> carpetas = carpetasGuardadas();
+            if (!carpetas.isEmpty()) { abrirRaiz(carpetas.get(0)); return; }
+            sinAcceso();
+            return;
+        }
+        cargarCarpeta();
+    }
+
+    // =====================================================================
+    // Menú
+    // =====================================================================
 
     @Override
     public boolean onCreateOptionsMenu(Menu menu) {
-        menu.add(0, M_DESHACER, 0, "↶").setShowAsAction(MenuItem.SHOW_AS_ACTION_ALWAYS);
-        menu.add(0, M_REHACER, 1, "↷").setShowAsAction(MenuItem.SHOW_AS_ACTION_ALWAYS);
-        menu.add(0, M_GUARDAR, 2, "Guardar").setShowAsAction(MenuItem.SHOW_AS_ACTION_IF_ROOM);
-        menu.add(0, M_BUSCAR, 3, "Buscar");
-        menu.add(0, M_NUEVO, 4, "Nuevo");
-        menu.add(0, M_ABRIR, 5, "Abrir…");
-        menu.add(0, M_GUARDAR_COMO, 6, "Guardar como…");
-        menu.add(0, M_LETRA_MAS, 7, "Letra más grande");
-        menu.add(0, M_LETRA_MENOS, 8, "Letra más chica");
-        menu.add(0, M_MONO, 9, "Letra de ancho fijo").setCheckable(true);
-        return true;
-    }
-
-    @Override
-    public boolean onPrepareOptionsMenu(Menu menu) {
-        MenuItem mono = menu.findItem(M_MONO);
-        if (mono != null) mono.setChecked(prefs.getBoolean("mono", false));
+        if (enExplorador) {
+            menu.add(0, M_CARPETA, 0, "Carpeta").setShowAsAction(MenuItem.SHOW_AS_ACTION_ALWAYS);
+            menu.add(0, M_NUEVO_AQUI, 1, "Nuevo archivo aquí…");
+            menu.add(0, M_TODOS, 2, "Mostrar todos los archivos").setCheckable(true)
+                    .setChecked(prefs.getBoolean("todos", false));
+            menu.add(0, M_ACTUALIZAR, 3, "Actualizar");
+            menu.add(0, M_ABRIR, 4, "Abrir con el selector de Android…");
+            menu.add(0, M_IR_EDITOR, 5, "Ir al editor");
+        } else {
+            menu.add(0, M_DESHACER, 0, "↶").setShowAsAction(MenuItem.SHOW_AS_ACTION_ALWAYS);
+            menu.add(0, M_REHACER, 1, "↷").setShowAsAction(MenuItem.SHOW_AS_ACTION_ALWAYS);
+            menu.add(0, M_GUARDAR, 2, "Guardar").setShowAsAction(MenuItem.SHOW_AS_ACTION_IF_ROOM);
+            menu.add(0, M_EXPLORADOR, 3, "Explorador");
+            menu.add(0, M_BUSCAR, 4, "Buscar");
+            menu.add(0, M_NUEVO, 5, "Nuevo");
+            menu.add(0, M_ABRIR, 6, "Abrir con el selector de Android…");
+            menu.add(0, M_GUARDAR_COMO, 7, "Guardar como…");
+            menu.add(0, M_CODIF, 8, "Codificación…");
+            menu.add(0, M_SALTOS, 9, "Saltos de línea…");
+            menu.add(0, M_LETRA_MAS, 10, "Letra más grande");
+            menu.add(0, M_LETRA_MENOS, 11, "Letra más chica");
+            menu.add(0, M_MONO, 12, "Letra de ancho fijo").setCheckable(true)
+                    .setChecked(prefs.getBoolean("mono", false));
+        }
         return true;
     }
 
@@ -229,10 +388,13 @@ public class MainActivity extends Activity {
             case M_DESHACER: deshacer(); return true;
             case M_REHACER: rehacer(); return true;
             case M_GUARDAR: guardar(); return true;
+            case M_EXPLORADOR: mostrarExplorador(); return true;
             case M_BUSCAR: abrirBusqueda(); return true;
-            case M_NUEVO: confirmarSiHayCambios(this::nuevo); return true;
+            case M_NUEVO: confirmarSiHayCambios(() -> { nuevo(); mostrarEditor(); }); return true;
             case M_ABRIR: confirmarSiHayCambios(this::elegirArchivo); return true;
-            case M_GUARDAR_COMO: guardarComo(); return true;
+            case M_GUARDAR_COMO: revisarCodificacion(this::guardarComo); return true;
+            case M_CODIF: elegirCodificacion(); return true;
+            case M_SALTOS: elegirSaltos(); return true;
             case M_LETRA_MAS: cambiarLetra(2f); return true;
             case M_LETRA_MENOS: cambiarLetra(-2f); return true;
             case M_MONO:
@@ -240,6 +402,15 @@ public class MainActivity extends Activity {
                 aplicarLetra();
                 invalidateOptionsMenu();
                 return true;
+            case M_CARPETA: selectorCarpetas(); return true;
+            case M_NUEVO_AQUI: nuevoArchivoAqui(); return true;
+            case M_TODOS:
+                prefs.edit().putBoolean("todos", !prefs.getBoolean("todos", false)).apply();
+                invalidateOptionsMenu();
+                cargarCarpeta();
+                return true;
+            case M_ACTUALIZAR: cargarCarpeta(); return true;
+            case M_IR_EDITOR: mostrarEditor(); return true;
         }
         return super.onOptionsItemSelected(item);
     }
@@ -247,7 +418,7 @@ public class MainActivity extends Activity {
     @Override
     public boolean onKeyDown(int keyCode, KeyEvent event) {
         // Atajos con teclado físico: Ctrl+Z, Ctrl+Y, Ctrl+S, Ctrl+F
-        if (event.isCtrlPressed()) {
+        if (!enExplorador && event.isCtrlPressed()) {
             switch (keyCode) {
                 case KeyEvent.KEYCODE_Z:
                     if (event.isShiftPressed()) rehacer(); else deshacer();
@@ -260,13 +431,21 @@ public class MainActivity extends Activity {
         return super.onKeyDown(keyCode, event);
     }
 
-    // ---------------- Salir con cambios ----------------
+    // =====================================================================
+    // Botón atrás y cambios sin guardar
+    // =====================================================================
 
     @Override
     @SuppressWarnings("deprecation")
     public void onBackPressed() {
+        if (enExplorador) {
+            if (ruta.size() > 1) { ruta.remove(ruta.size() - 1); cargarCarpeta(); return; }
+            confirmarSiHayCambios(this::finish);
+            return;
+        }
         if (barraBuscar.getVisibility() == View.VISIBLE) { cerrarBusqueda(); return; }
-        confirmarSiHayCambios(this::finish);
+        if (abiertoDesdeFuera) confirmarSiHayCambios(this::finish);
+        else mostrarExplorador();   // el texto se queda; puedes volver con "Ir al editor"
     }
 
     private void confirmarSiHayCambios(Runnable siguiente) {
@@ -280,7 +459,9 @@ public class MainActivity extends Activity {
                 .show();
     }
 
-    // ---------------- Abrir ----------------
+    // =====================================================================
+    // Abrir
+    // =====================================================================
 
     @Override
     protected void onNewIntent(Intent intent) {
@@ -292,7 +473,10 @@ public class MainActivity extends Activity {
     private void manejarIntent(Intent i) {
         if (i == null || i.getData() == null) return;
         String a = i.getAction();
-        if (Intent.ACTION_VIEW.equals(a) || Intent.ACTION_EDIT.equals(a)) abrir(i.getData());
+        if (Intent.ACTION_VIEW.equals(a) || Intent.ACTION_EDIT.equals(a)) {
+            abiertoDesdeFuera = true;
+            abrir(i.getData());
+        }
     }
 
     private void elegirArchivo() {
@@ -301,6 +485,8 @@ public class MainActivity extends Activity {
         i.setType("*/*");
         i.addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION | Intent.FLAG_GRANT_WRITE_URI_PERMISSION
                 | Intent.FLAG_GRANT_PERSISTABLE_URI_PERMISSION);
+        Uri inicial = carpetaActualUri();
+        if (inicial != null) i.putExtra(DocumentsContract.EXTRA_INITIAL_URI, inicial);
         try {
             startActivityForResult(i, REQ_ABRIR);
         } catch (Exception e) {
@@ -328,37 +514,59 @@ public class MainActivity extends Activity {
             return;
         }
         final byte[] d = datos;
-        if (d.length > LIMITE_AVISO) {
+        StringBuilder razones = new StringBuilder();
+        if (d.length > LIMITE_AVISO)
+            razones.append(String.format(Locale.US, "Pesa %.1f MB y la edición puede ir lenta.\n\n", d.length / 1048576f));
+        if (pareceBinario(d))
+            razones.append("No parece un archivo de texto: puede verse con caracteres raros, y si lo guardas se puede dañar.\n\n");
+        if (razones.length() > 0) {
             new AlertDialog.Builder(this)
-                    .setTitle("Archivo grande")
-                    .setMessage(String.format(Locale.US, "Pesa %.1f MB y la edición puede ir lenta. ¿Abrirlo?",
-                            d.length / 1048576f))
-                    .setPositiveButton("Abrir", (x, w) -> cargar(u, d))
+                    .setTitle("¿Abrir «" + nombreDe(u) + "»?")
+                    .setMessage(razones.toString().trim())
+                    .setPositiveButton("Abrir", (x, w) -> cargar(u, d, null))
                     .setNegativeButton("Cancelar", null)
                     .show();
         } else {
-            cargar(u, d);
+            cargar(u, d, null);
         }
     }
 
-    private void cargar(Uri u, byte[] datos) {
-        // Detectar codificación
+    /** Carga los bytes en el editor. Si forzar != null, usa esa codificación (índice de NOMBRES_CODIF). */
+    private void cargar(Uri u, byte[] datos, Integer forzar) {
         int salto = 0;
-        if (datos.length >= 3 && (datos[0] & 0xFF) == 0xEF && (datos[1] & 0xFF) == 0xBB && (datos[2] & 0xFF) == 0xBF) {
+        if (forzar != null) {
+            fijarCodificacion(forzar);
+            if (bomCoincide(datos, bom)) salto = bom.length;
+        } else if (datos.length >= 3 && (datos[0] & 0xFF) == 0xEF && (datos[1] & 0xFF) == 0xBB && (datos[2] & 0xFF) == 0xBF) {
             charset = StandardCharsets.UTF_8; salto = 3;
         } else if (datos.length >= 2 && (datos[0] & 0xFF) == 0xFF && (datos[1] & 0xFF) == 0xFE) {
             charset = StandardCharsets.UTF_16LE; salto = 2;
         } else if (datos.length >= 2 && (datos[0] & 0xFF) == 0xFE && (datos[1] & 0xFF) == 0xFF) {
             charset = StandardCharsets.UTF_16BE; salto = 2;
         } else {
-            charset = esUtf8Valido(datos) ? StandardCharsets.UTF_8 : Charset.forName("windows-1252");
+            int u16 = utf16SinBom(datos);
+            if (u16 == 1) charset = StandardCharsets.UTF_16LE;
+            else if (u16 == 2) charset = StandardCharsets.UTF_16BE;
+            else charset = esUtf8Valido(datos) ? StandardCharsets.UTF_8 : Charset.forName("windows-1252");
         }
-        bom = new byte[salto];
-        System.arraycopy(datos, 0, bom, 0, salto);
+        if (forzar == null) {
+            bom = new byte[salto];
+            System.arraycopy(datos, 0, bom, 0, salto);
+        }
         String texto = new String(datos, salto, datos.length - salto, charset);
 
-        finDeLineaWindows = texto.contains("\r\n");
-        if (finDeLineaWindows) texto = texto.replace("\r\n", "\n");
+        // Saltos de línea: Windows (\r\n), Linux/Android/macOS/iOS (\n) o Mac antiguo (\r)
+        int crlf = 0, cr = 0, lf = 0;
+        for (int i = 0; i < texto.length(); i++) {
+            char c = texto.charAt(i);
+            if (c == '\r') {
+                if (i + 1 < texto.length() && texto.charAt(i + 1) == '\n') { crlf++; i++; } else cr++;
+            } else if (c == '\n') lf++;
+        }
+        if (crlf > 0 && crlf >= lf && crlf >= cr) saltos = "\r\n";
+        else if (cr > lf) saltos = "\r";
+        else saltos = "\n";
+        if (crlf + cr > 0) texto = texto.replace("\r\n", "\n").replace('\r', '\n');
 
         aplicando = true;
         editor.setText(texto);
@@ -367,17 +575,25 @@ public class MainActivity extends Activity {
 
         uri = u;
         nombre = nombreDe(u);
+        bytesOriginales = datos;
         pilaDeshacer.clear();
         pilaRehacer.clear();
         modificado = false;
-        actualizarTitulo();
         if (barraBuscar.getVisibility() == View.VISIBLE) cerrarBusqueda();
+        actualizarEstado();
+        mostrarEditor();
 
-        // Intentar conservar permiso de escritura (solo funciona con el selector de Android)
+        // Conservar permiso si se puede (solo funciona con el selector de Android)
         try {
             getContentResolver().takePersistableUriPermission(u,
                     Intent.FLAG_GRANT_READ_URI_PERMISSION | Intent.FLAG_GRANT_WRITE_URI_PERMISSION);
         } catch (Exception ignorado) { }
+    }
+
+    private boolean bomCoincide(byte[] d, byte[] b) {
+        if (b.length == 0 || d.length < b.length) return false;
+        for (int i = 0; i < b.length; i++) if (d[i] != b[i]) return false;
+        return true;
     }
 
     private boolean esUtf8Valido(byte[] d) {
@@ -390,6 +606,34 @@ public class MainActivity extends Activity {
         } catch (Exception e) {
             return false;
         }
+    }
+
+    /** UTF-16 sin BOM (algunos programas de Windows): 1 = LE, 2 = BE, 0 = no. */
+    private int utf16SinBom(byte[] d) {
+        int n = Math.min(d.length, 8192) & ~1;
+        if (n < 4) return 0;
+        int cerosPar = 0, cerosImpar = 0;
+        for (int i = 0; i < n; i++) {
+            if (d[i] == 0) { if ((i & 1) == 0) cerosPar++; else cerosImpar++; }
+        }
+        int mitad = n / 2;
+        if (cerosImpar > mitad * 0.3 && cerosPar < mitad * 0.05) return 1;
+        if (cerosPar > mitad * 0.3 && cerosImpar < mitad * 0.05) return 2;
+        return 0;
+    }
+
+    private boolean pareceBinario(byte[] d) {
+        if (d.length >= 2 && (((d[0] & 0xFF) == 0xFF && (d[1] & 0xFF) == 0xFE) || ((d[0] & 0xFF) == 0xFE && (d[1] & 0xFF) == 0xFF)))
+            return false;
+        if (utf16SinBom(d) != 0) return false;
+        int n = Math.min(d.length, 8192);
+        int raros = 0;
+        for (int i = 0; i < n; i++) {
+            int b = d[i] & 0xFF;
+            if (b == 0) return true;
+            if (b < 0x09 || (b > 0x0D && b < 0x20 && b != 0x1B)) raros++;
+        }
+        return n > 0 && raros > n / 10;
     }
 
     private String nombreDe(Uri u) {
@@ -411,29 +655,114 @@ public class MainActivity extends Activity {
         nombre = "Sin título";
         charset = StandardCharsets.UTF_8;
         bom = new byte[0];
-        finDeLineaWindows = false;
+        saltos = "\n";
+        bytesOriginales = null;
+        abiertoDesdeFuera = false;
         pilaDeshacer.clear();
         pilaRehacer.clear();
         modificado = false;
         actualizarTitulo();
+        actualizarEstado();
         editor.requestFocus();
     }
 
-    // ---------------- Guardar ----------------
+    // =====================================================================
+    // Codificación y saltos de línea
+    // =====================================================================
+
+    private int indiceCodificacion() {
+        if (charset.equals(StandardCharsets.UTF_8)) return bom.length > 0 ? 1 : 0;
+        if (charset.equals(StandardCharsets.UTF_16LE)) return 2;
+        if (charset.equals(StandardCharsets.UTF_16BE)) return 3;
+        return 4;
+    }
+
+    private void fijarCodificacion(int i) {
+        switch (i) {
+            case 0: charset = StandardCharsets.UTF_8; bom = new byte[0]; break;
+            case 1: charset = StandardCharsets.UTF_8; bom = new byte[]{(byte) 0xEF, (byte) 0xBB, (byte) 0xBF}; break;
+            case 2: charset = StandardCharsets.UTF_16LE; bom = new byte[]{(byte) 0xFF, (byte) 0xFE}; break;
+            case 3: charset = StandardCharsets.UTF_16BE; bom = new byte[]{(byte) 0xFE, (byte) 0xFF}; break;
+            default: charset = Charset.forName("windows-1252"); bom = new byte[0]; break;
+        }
+    }
+
+    private int indiceSaltos() {
+        for (int i = 0; i < VALORES_SALTOS.length; i++) if (VALORES_SALTOS[i].equals(saltos)) return i;
+        return 1;
+    }
+
+    private void elegirCodificacion() {
+        new AlertDialog.Builder(this)
+                .setTitle("Codificación")
+                .setSingleChoiceItems(NOMBRES_CODIF, indiceCodificacion(), (d, i) -> {
+                    d.dismiss();
+                    if (i == indiceCodificacion()) return;
+                    if (bytesOriginales == null) {
+                        fijarCodificacion(i); marcarModificado(); actualizarEstado();
+                        return;
+                    }
+                    new AlertDialog.Builder(this)
+                            .setTitle(NOMBRES_CODIF[i])
+                            .setMessage("• Guardar con esta: el texto se queda igual y se guardará en " + NOMBRES_CODIF[i]
+                                    + ".\n\n• Volver a leer: úsalo si ves letras raras (Ã±, Ã©, �). Relee el archivo original con esta codificación"
+                                    + (modificado ? " y se pierden los cambios sin guardar." : "."))
+                            .setPositiveButton("Guardar con esta", (x, w) -> {
+                                fijarCodificacion(i); marcarModificado(); actualizarEstado();
+                            })
+                            .setNegativeButton("Volver a leer", (x, w) -> cargar(uri, bytesOriginales, i))
+                            .setNeutralButton("Cancelar", null)
+                            .show();
+                })
+                .show();
+    }
+
+    private void elegirSaltos() {
+        new AlertDialog.Builder(this)
+                .setTitle("Saltos de línea al guardar")
+                .setSingleChoiceItems(NOMBRES_SALTOS, indiceSaltos(), (d, i) -> {
+                    d.dismiss();
+                    if (!VALORES_SALTOS[i].equals(saltos)) {
+                        saltos = VALORES_SALTOS[i];
+                        marcarModificado();
+                        actualizarEstado();
+                    }
+                })
+                .show();
+    }
+
+    /** Si hay caracteres que no caben en la codificación actual (p. ej. emojis en ANSI), ofrece cambiar a UTF-8. */
+    private void revisarCodificacion(Runnable continuar) {
+        if (charset.newEncoder().canEncode(editor.getText().toString())) { continuar.run(); return; }
+        new AlertDialog.Builder(this)
+                .setTitle("Caracteres no compatibles")
+                .setMessage("El texto tiene caracteres que no existen en " + NOMBRES_CODIF[indiceCodificacion()]
+                        + " y se perderían. ¿Guardar en UTF-8?")
+                .setPositiveButton("Usar UTF-8", (d, w) -> { fijarCodificacion(0); actualizarEstado(); continuar.run(); })
+                .setNegativeButton("Cancelar", (d, w) -> despuesDeGuardar = null)
+                .setOnCancelListener(d -> despuesDeGuardar = null)
+                .show();
+    }
+
+    // =====================================================================
+    // Guardar
+    // =====================================================================
 
     private void guardar() {
-        if (uri == null) { guardarComo(); return; }
-        if (escribir(uri)) {
-            terminarGuardado();
-        } else {
-            despuesDeGuardar = null;
-            new AlertDialog.Builder(this)
-                    .setTitle("No se pudo guardar")
-                    .setMessage("Este archivo no permite escritura desde aquí (la app que lo abrió solo dio permiso de lectura). ¿Guardarlo con «Guardar como»?")
-                    .setPositiveButton("Guardar como", (d, w) -> guardarComo())
-                    .setNegativeButton("Cancelar", null)
-                    .show();
-        }
+        revisarCodificacion(() -> {
+            if (uri == null) { guardarComo(); return; }
+            if (escribir(uri)) {
+                terminarGuardado();
+            } else {
+                despuesDeGuardar = null;
+                new AlertDialog.Builder(this)
+                        .setTitle("No se pudo guardar")
+                        .setMessage("Este archivo no permite escritura desde aquí (la app que lo abrió solo dio permiso de lectura). ¿Guardarlo con «Guardar como»?")
+                        .setPositiveButton("Guardar como", (d, w) -> guardarComo())
+                        .setNegativeButton("Cancelar", null)
+                        .show();
+            }
+        });
     }
 
     private void guardarComo() {
@@ -442,6 +771,8 @@ public class MainActivity extends Activity {
         i.addCategory(Intent.CATEGORY_OPENABLE);
         i.setType(mimePara(sugerido));
         i.putExtra(Intent.EXTRA_TITLE, sugerido);
+        Uri inicial = carpetaActualUri();
+        if (inicial != null) i.putExtra(DocumentsContract.EXTRA_INITIAL_URI, inicial);
         try {
             startActivityForResult(i, REQ_GUARDAR_COMO);
         } catch (Exception e) {
@@ -463,7 +794,7 @@ public class MainActivity extends Activity {
 
     private boolean escribir(Uri destino) {
         String texto = editor.getText().toString();
-        if (finDeLineaWindows) texto = texto.replace("\n", "\r\n");
+        if (!saltos.equals("\n")) texto = texto.replace("\n", saltos);
         byte[] cuerpo = texto.getBytes(charset);
         String[] modos = {"wt", "w"};
         for (String modo : modos) {
@@ -472,6 +803,10 @@ public class MainActivity extends Activity {
                 out.write(bom);
                 out.write(cuerpo);
                 out.flush();
+                ByteArrayOutputStream copia = new ByteArrayOutputStream();
+                copia.write(bom);
+                copia.write(cuerpo);
+                bytesOriginales = copia.toByteArray();
                 return true;
             } catch (Exception ignorado) { }
         }
@@ -496,6 +831,7 @@ public class MainActivity extends Activity {
         }
         Uri u = data.getData();
         if (req == REQ_ABRIR) {
+            abiertoDesdeFuera = false;
             abrir(u);
         } else if (req == REQ_GUARDAR_COMO) {
             if (escribir(u)) {
@@ -510,10 +846,299 @@ public class MainActivity extends Activity {
                 despuesDeGuardar = null;
                 aviso("No se pudo guardar el archivo");
             }
+        } else if (req == REQ_CARPETA) {
+            try {
+                getContentResolver().takePersistableUriPermission(u,
+                        Intent.FLAG_GRANT_READ_URI_PERMISSION | Intent.FLAG_GRANT_WRITE_URI_PERMISSION);
+            } catch (Exception e) {
+                aviso("No se pudo obtener permiso para esa carpeta");
+                return;
+            }
+            Set<String> set = new HashSet<>(prefs.getStringSet("carpetas", new HashSet<>()));
+            set.add(u.toString());
+            prefs.edit().putStringSet("carpetas", set).apply();
+            abrirRaiz(u);
         }
     }
 
-    // ---------------- Deshacer / rehacer ----------------
+    // =====================================================================
+    // Explorador
+    // =====================================================================
+
+    private boolean tienePermiso(Uri u) {
+        for (UriPermission p : getContentResolver().getPersistedUriPermissions())
+            if (p.getUri().equals(u) && p.isReadPermission()) return true;
+        return false;
+    }
+
+    private List<Uri> carpetasGuardadas() {
+        List<Uri> lista = new ArrayList<>();
+        Set<String> set = new HashSet<>(prefs.getStringSet("carpetas", new HashSet<>()));
+        boolean cambio = false;
+        for (String s : new ArrayList<>(set)) {
+            Uri u = Uri.parse(s);
+            if (tienePermiso(u)) lista.add(u); else { set.remove(s); cambio = true; }
+        }
+        if (cambio) prefs.edit().putStringSet("carpetas", set).apply();
+        Collections.sort(lista, (a, b) -> etiquetaRaiz(a).compareToIgnoreCase(etiquetaRaiz(b)));
+        return lista;
+    }
+
+    /** "primary:Documents/notas" → "Documents/notas" */
+    private String etiquetaRaiz(Uri arbol) {
+        String id = DocumentsContract.getTreeDocumentId(arbol);
+        int p = id.indexOf(':');
+        String resto = p >= 0 ? id.substring(p + 1) : id;
+        if (resto.isEmpty()) return id.startsWith("primary") ? "Almacenamiento interno" : "Tarjeta SD";
+        return id.startsWith("primary") ? resto : "SD/" + resto;
+    }
+
+    private void pedirCarpeta(boolean documentos) {
+        Intent i = new Intent(Intent.ACTION_OPEN_DOCUMENT_TREE);
+        i.addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION | Intent.FLAG_GRANT_WRITE_URI_PERMISSION
+                | Intent.FLAG_GRANT_PERSISTABLE_URI_PERMISSION | Intent.FLAG_GRANT_PREFIX_URI_PERMISSION);
+        if (documentos)
+            i.putExtra(DocumentsContract.EXTRA_INITIAL_URI, DocumentsContract.buildDocumentUri(PROVEEDOR, "primary:Documents"));
+        try {
+            startActivityForResult(i, REQ_CARPETA);
+            if (documentos) aviso("Toca «Usar esta carpeta» y luego «Permitir»");
+        } catch (Exception e) {
+            aviso("No se encontró el selector de carpetas");
+        }
+    }
+
+    private void abrirRaiz(Uri arbol) {
+        raiz = arbol;
+        prefs.edit().putString("carpeta_actual", arbol.toString()).apply();
+        ruta.clear();
+        ruta.add(new String[]{DocumentsContract.getTreeDocumentId(arbol), etiquetaRaiz(arbol)});
+        if (!enExplorador) mostrarExplorador(); else cargarCarpeta();
+    }
+
+    private Uri carpetaActualUri() {
+        if (raiz == null || ruta.isEmpty()) return null;
+        return DocumentsContract.buildDocumentUriUsingTree(raiz, ruta.get(ruta.size() - 1)[0]);
+    }
+
+    private void sinAcceso() {
+        items = new ArrayList<>();
+        adaptador.notifyDataSetChanged();
+        rutaTxt.setText("Sin carpeta");
+        vacioTxt.setText("Android pide que elijas una vez la carpeta que Libreta puede ver.\n\nEmpieza con Documents; después puedes agregar más carpetas desde «Carpeta».");
+        vacioTxt.setVisibility(View.VISIBLE);
+        botonAcceso.setVisibility(View.VISIBLE);
+    }
+
+    private void cargarCarpeta() {
+        if (raiz == null || ruta.isEmpty()) { sinAcceso(); return; }
+        botonAcceso.setVisibility(View.GONE);
+        StringBuilder sb = new StringBuilder("📂 ");
+        for (int i = 0; i < ruta.size(); i++) { if (i > 0) sb.append(" / "); sb.append(ruta.get(i)[1]); }
+        rutaTxt.setText(sb.toString() + "   ▾");
+
+        final Uri arbol = raiz;
+        final String docId = ruta.get(ruta.size() - 1)[0];
+        final boolean todos = prefs.getBoolean("todos", false);
+        final boolean hayArriba = ruta.size() > 1;
+        final int gen = ++generacion;
+        new Thread(() -> {
+            List<Item> lista = new ArrayList<>();
+            String error = null;
+            Uri hijos = DocumentsContract.buildChildDocumentsUriUsingTree(arbol, docId);
+            String[] cols = {DocumentsContract.Document.COLUMN_DOCUMENT_ID, DocumentsContract.Document.COLUMN_DISPLAY_NAME,
+                    DocumentsContract.Document.COLUMN_MIME_TYPE, DocumentsContract.Document.COLUMN_SIZE,
+                    DocumentsContract.Document.COLUMN_LAST_MODIFIED};
+            try (Cursor c = getContentResolver().query(hijos, cols, null, null, null)) {
+                while (c != null && c.moveToNext()) {
+                    Item it = new Item();
+                    it.id = c.getString(0);
+                    it.nombre = c.getString(1);
+                    it.mime = c.getString(2);
+                    it.tam = c.isNull(3) ? 0 : c.getLong(3);
+                    it.fecha = c.isNull(4) ? 0 : c.getLong(4);
+                    it.carpeta = DocumentsContract.Document.MIME_TYPE_DIR.equals(it.mime);
+                    if (it.nombre == null || it.nombre.startsWith(".")) continue;
+                    if (!it.carpeta && !todos && !esTexto(it)) continue;
+                    lista.add(it);
+                }
+            } catch (Exception e) {
+                error = e.getMessage();
+            }
+            Collections.sort(lista, (a, b) -> {
+                if (a.carpeta != b.carpeta) return a.carpeta ? -1 : 1;
+                return a.nombre.compareToIgnoreCase(b.nombre);
+            });
+            if (hayArriba) {
+                Item subir = new Item();
+                subir.subir = true;
+                subir.nombre = "..";
+                lista.add(0, subir);
+            }
+            final String err = error;
+            runOnUiThread(() -> {
+                if (gen != generacion) return;
+                items = lista;
+                adaptador.notifyDataSetChanged();
+                boolean vacio = lista.size() == (hayArriba ? 1 : 0);
+                if (err != null) {
+                    vacioTxt.setText("No se pudo leer la carpeta.\nQuizá se quitó el permiso: vuelve a elegirla desde «Carpeta».");
+                    vacioTxt.setVisibility(View.VISIBLE);
+                } else if (vacio) {
+                    vacioTxt.setText(todos ? "Carpeta vacía" : "No hay archivos de texto aquí.\n(Menú → «Mostrar todos los archivos» para ver el resto)");
+                    vacioTxt.setVisibility(View.VISIBLE);
+                } else {
+                    vacioTxt.setVisibility(View.GONE);
+                }
+            });
+        }).start();
+    }
+
+    private boolean esTexto(Item it) {
+        if (it.mime != null && it.mime.startsWith("text/")) return true;
+        int p = it.nombre.lastIndexOf('.');
+        return p >= 0 && EXT_TEXTO.contains(it.nombre.substring(p + 1).toLowerCase(Locale.ROOT));
+    }
+
+    private void tocarItem(Item it) {
+        if (it.subir) { ruta.remove(ruta.size() - 1); cargarCarpeta(); return; }
+        if (it.carpeta) { ruta.add(new String[]{it.id, it.nombre}); cargarCarpeta(); return; }
+        final Uri doc = DocumentsContract.buildDocumentUriUsingTree(raiz, it.id);
+        confirmarSiHayCambios(() -> { abiertoDesdeFuera = false; abrir(doc); });
+    }
+
+    private void selectorCarpetas() {
+        final List<Uri> carpetas = carpetasGuardadas();
+        final List<String> etiquetas = new ArrayList<>();
+        final List<Runnable> acciones = new ArrayList<>();
+        boolean hayDocuments = false;
+        for (final Uri c : carpetas) {
+            String e = etiquetaRaiz(c);
+            if (e.equals("Documents")) hayDocuments = true;
+            etiquetas.add((c.equals(raiz) ? "✓  " : "📁  ") + e);
+            acciones.add(() -> abrirRaiz(c));
+        }
+        if (!hayDocuments) {
+            etiquetas.add("📄  Dar acceso a Documents");
+            acciones.add(() -> pedirCarpeta(true));
+        }
+        etiquetas.add("➕  Agregar otra carpeta…");
+        acciones.add(() -> pedirCarpeta(false));
+        if (raiz != null) {
+            etiquetas.add("➖  Quitar «" + etiquetaRaiz(raiz) + "» de la lista");
+            acciones.add(this::quitarCarpetaActual);
+        }
+        new AlertDialog.Builder(this)
+                .setTitle("Carpetas")
+                .setItems(etiquetas.toArray(new String[0]), (d, i) -> acciones.get(i).run())
+                .show();
+    }
+
+    private void quitarCarpetaActual() {
+        if (raiz == null) return;
+        try {
+            getContentResolver().releasePersistableUriPermission(raiz,
+                    Intent.FLAG_GRANT_READ_URI_PERMISSION | Intent.FLAG_GRANT_WRITE_URI_PERMISSION);
+        } catch (Exception ignorado) { }
+        Set<String> set = new HashSet<>(prefs.getStringSet("carpetas", new HashSet<>()));
+        set.remove(raiz.toString());
+        prefs.edit().putStringSet("carpetas", set).remove("carpeta_actual").apply();
+        raiz = null;
+        ruta.clear();
+        List<Uri> quedan = carpetasGuardadas();
+        if (!quedan.isEmpty()) abrirRaiz(quedan.get(0)); else sinAcceso();
+    }
+
+    private void nuevoArchivoAqui() {
+        final Uri carpeta = carpetaActualUri();
+        if (carpeta == null) { aviso("Primero elige una carpeta"); return; }
+        final EditText campo = new EditText(this);
+        campo.setSingleLine(true);
+        campo.setText("nota.txt");
+        campo.setSelection(0, 4);
+        new AlertDialog.Builder(this)
+                .setTitle("Nuevo archivo")
+                .setView(campo)
+                .setPositiveButton("Crear", (d, w) -> {
+                    String n = campo.getText().toString().trim();
+                    if (n.isEmpty()) return;
+                    if (!n.contains(".")) n += ".txt";
+                    final String nom = n;
+                    confirmarSiHayCambios(() -> {
+                        try {
+                            Uri nuevoDoc = DocumentsContract.createDocument(getContentResolver(), carpeta, mimePara(nom), nom);
+                            if (nuevoDoc == null) throw new Exception("sin respuesta");
+                            nuevo();
+                            uri = nuevoDoc;
+                            nombre = nombreDe(nuevoDoc);
+                            actualizarTitulo();
+                            mostrarEditor();
+                        } catch (Exception e) {
+                            aviso("No se pudo crear: " + e.getMessage());
+                        }
+                    });
+                })
+                .setNegativeButton("Cancelar", null)
+                .show();
+    }
+
+    private String tamTexto(long b) {
+        if (b < 1024) return b + " B";
+        if (b < 1048576) return String.format(Locale.US, "%.1f KB", b / 1024f);
+        return String.format(Locale.US, "%.1f MB", b / 1048576f);
+    }
+
+    private class Adaptador extends BaseAdapter {
+        public int getCount() { return items.size(); }
+        public Object getItem(int p) { return items.get(p); }
+        public long getItemId(int p) { return p; }
+
+        public View getView(int p, View v, ViewGroup padre) {
+            TextView icono, titulo, detalle;
+            if (v == null) {
+                LinearLayout fila = new LinearLayout(MainActivity.this);
+                fila.setOrientation(LinearLayout.HORIZONTAL);
+                fila.setGravity(Gravity.CENTER_VERTICAL);
+                fila.setPadding(dp(12), dp(10), dp(12), dp(10));
+                icono = new TextView(MainActivity.this);
+                icono.setTextSize(TypedValue.COMPLEX_UNIT_SP, 22);
+                icono.setPadding(0, 0, dp(12), 0);
+                fila.addView(icono);
+                LinearLayout textos = new LinearLayout(MainActivity.this);
+                textos.setOrientation(LinearLayout.VERTICAL);
+                titulo = new TextView(MainActivity.this);
+                titulo.setTextColor(0xFFE6E6E6);
+                titulo.setTextSize(TypedValue.COMPLEX_UNIT_SP, 16);
+                detalle = new TextView(MainActivity.this);
+                detalle.setTextColor(0xFF78909C);
+                detalle.setTextSize(TypedValue.COMPLEX_UNIT_SP, 12);
+                textos.addView(titulo);
+                textos.addView(detalle);
+                fila.addView(textos, new LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1));
+                fila.setTag(new TextView[]{icono, titulo, detalle});
+                v = fila;
+            }
+            TextView[] t = (TextView[]) v.getTag();
+            Item it = items.get(p);
+            if (it.subir) {
+                t[0].setText("⬆");
+                t[1].setText("Subir");
+                t[2].setVisibility(View.GONE);
+            } else {
+                t[0].setText(it.carpeta ? "📁" : "📄");
+                t[1].setText(it.nombre);
+                String det = it.fecha > 0
+                        ? DateFormat.format("dd/MM/yyyy HH:mm", it.fecha).toString() : "";
+                if (!it.carpeta) det = tamTexto(it.tam) + (det.isEmpty() ? "" : "  ·  " + det);
+                t[2].setText(det);
+                t[2].setVisibility(det.isEmpty() ? View.GONE : View.VISIBLE);
+            }
+            return v;
+        }
+    }
+
+    // =====================================================================
+    // Deshacer / rehacer
+    // =====================================================================
 
     private final TextWatcher vigilante = new TextWatcher() {
         @Override
@@ -583,7 +1208,9 @@ public class MainActivity extends Activity {
         marcarModificado();
     }
 
-    // ---------------- Buscar ----------------
+    // =====================================================================
+    // Buscar
+    // =====================================================================
 
     private void abrirBusqueda() {
         barraBuscar.setVisibility(View.VISIBLE);

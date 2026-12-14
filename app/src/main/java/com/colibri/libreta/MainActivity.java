@@ -2,6 +2,8 @@ package com.colibri.libreta;
 
 import android.app.Activity;
 import android.app.AlertDialog;
+import android.content.ClipData;
+import android.content.ClipboardManager;
 import android.content.ContentResolver;
 import android.content.Intent;
 import android.content.SharedPreferences;
@@ -14,6 +16,7 @@ import android.os.Bundle;
 import android.provider.DocumentsContract;
 import android.provider.OpenableColumns;
 import android.text.Editable;
+import android.text.InputFilter;
 import android.text.InputType;
 import android.text.Spanned;
 import android.text.TextUtils;
@@ -67,7 +70,7 @@ public class MainActivity extends Activity {
 
     private static final int M_DESHACER = 1, M_REHACER = 2, M_BUSCAR = 3, M_NUEVO = 4, M_ABRIR = 5,
             M_GUARDAR = 6, M_GUARDAR_COMO = 7, M_LETRA_MAS = 8, M_LETRA_MENOS = 9, M_MONO = 10,
-            M_EXPLORADOR = 11, M_CODIF = 12, M_SALTOS = 13,
+            M_EXPLORADOR = 11, M_CODIF = 12, M_SALTOS = 13, M_MODO = 14, M_COPIAR_TODO = 15,
             M_CARPETA = 20, M_NUEVO_AQUI = 21, M_TODOS = 22, M_ACTUALIZAR = 23, M_IR_EDITOR = 24;
 
     private static final String PROVEEDOR = "com.android.externalstorage.documents";
@@ -108,6 +111,7 @@ public class MainActivity extends Activity {
     private String saltos = "\n";
     private byte[] bytesOriginales;
     private boolean modificado = false;
+    private boolean soloLectura = false;   // los archivos abren en solo lectura; ✏️ para editar
     private Runnable despuesDeGuardar;
 
     // Deshacer / rehacer
@@ -217,6 +221,9 @@ public class MainActivity extends Activity {
         editor.setHorizontallyScrolling(false);   // ajuste de línea
         editor.setVerticalScrollBarEnabled(true);
         editor.addTextChangedListener(vigilante);
+        // En solo lectura se bloquea cualquier cambio (teclado, pegar, cortar), pero se puede seleccionar y copiar
+        editor.setFilters(new InputFilter[]{(src, st, en, dest, dst, den) ->
+                (soloLectura && !aplicando) ? dest.subSequence(dst, den) : null});
         vistaEditor.addView(editor, new LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, 0, 1));
 
         estado = new TextView(this);
@@ -300,7 +307,7 @@ public class MainActivity extends Activity {
 
     private void actualizarTitulo() {
         if (getActionBar() == null) return;
-        getActionBar().setTitle(enExplorador ? "Libreta" : (modificado ? "• " : "") + nombre);
+        getActionBar().setTitle(enExplorador ? "Libreta" : (modificado ? "• " : "") + (soloLectura ? "🔒 " : "") + nombre);
     }
 
     private void actualizarEstado() {
@@ -308,7 +315,7 @@ public class MainActivity extends Activity {
     }
 
     private void marcarModificado() {
-        if (!modificado) { modificado = true; actualizarTitulo(); }
+        if (!modificado) { modificado = true; actualizarTitulo(); invalidateOptionsMenu(); }
     }
 
     private void aviso(String t) { Toast.makeText(this, t, Toast.LENGTH_SHORT).show(); }
@@ -364,9 +371,14 @@ public class MainActivity extends Activity {
             menu.add(0, M_ABRIR, 4, "Abrir con el selector de Android…");
             menu.add(0, M_IR_EDITOR, 5, "Ir al editor");
         } else {
-            menu.add(0, M_DESHACER, 0, "↶").setShowAsAction(MenuItem.SHOW_AS_ACTION_ALWAYS);
-            menu.add(0, M_REHACER, 1, "↷").setShowAsAction(MenuItem.SHOW_AS_ACTION_ALWAYS);
-            menu.add(0, M_GUARDAR, 2, "Guardar").setShowAsAction(MenuItem.SHOW_AS_ACTION_IF_ROOM);
+            menu.add(0, M_MODO, 0, soloLectura ? "✏️" : "👁").setShowAsAction(MenuItem.SHOW_AS_ACTION_ALWAYS);
+            if (!soloLectura) {
+                menu.add(0, M_DESHACER, 0, "↶").setShowAsAction(MenuItem.SHOW_AS_ACTION_ALWAYS);
+                menu.add(0, M_REHACER, 1, "↷").setShowAsAction(MenuItem.SHOW_AS_ACTION_ALWAYS);
+            }
+            if (!soloLectura || modificado)
+                menu.add(0, M_GUARDAR, 2, "Guardar").setShowAsAction(MenuItem.SHOW_AS_ACTION_IF_ROOM);
+            menu.add(0, M_COPIAR_TODO, 3, "Copiar todo");
             menu.add(0, M_EXPLORADOR, 3, "Explorador");
             menu.add(0, M_BUSCAR, 4, "Buscar");
             menu.add(0, M_NUEVO, 5, "Nuevo");
@@ -385,6 +397,8 @@ public class MainActivity extends Activity {
     @Override
     public boolean onOptionsItemSelected(MenuItem item) {
         switch (item.getItemId()) {
+            case M_MODO: cambiarModo(); return true;
+            case M_COPIAR_TODO: copiarTodo(); return true;
             case M_DESHACER: deshacer(); return true;
             case M_REHACER: rehacer(); return true;
             case M_GUARDAR: guardar(); return true;
@@ -576,6 +590,8 @@ public class MainActivity extends Activity {
         uri = u;
         nombre = nombreDe(u);
         bytesOriginales = datos;
+        soloLectura = true;
+        aplicarModo();
         pilaDeshacer.clear();
         pilaRehacer.clear();
         modificado = false;
@@ -648,6 +664,8 @@ public class MainActivity extends Activity {
     }
 
     private void nuevo() {
+        soloLectura = false;
+        aplicarModo();
         aplicando = true;
         editor.setText("");
         aplicando = false;
@@ -1181,7 +1199,36 @@ public class MainActivity extends Activity {
         if (pilaDeshacer.size() > 1000) pilaDeshacer.pollFirst();
     }
 
+    private void aplicarModo() {
+        editor.setShowSoftInputOnFocus(!soloLectura);
+        editor.setCursorVisible(!soloLectura);
+        if (soloLectura) ocultarTeclado();
+        actualizarTitulo();
+        invalidateOptionsMenu();
+    }
+
+    private void cambiarModo() {
+        soloLectura = !soloLectura;
+        aplicarModo();
+        if (soloLectura) {
+            aviso("Solo lectura");
+        } else {
+            editor.requestFocus();
+            InputMethodManager imm = (InputMethodManager) getSystemService(INPUT_METHOD_SERVICE);
+            if (imm != null) imm.showSoftInput(editor, InputMethodManager.SHOW_IMPLICIT);
+            aviso("Modo edición");
+        }
+    }
+
+    private void copiarTodo() {
+        ClipboardManager cm = (ClipboardManager) getSystemService(CLIPBOARD_SERVICE);
+        if (cm == null) return;
+        cm.setPrimaryClip(ClipData.newPlainText(nombre, editor.getText().toString()));
+        if (android.os.Build.VERSION.SDK_INT < 33) aviso("Texto copiado");   // Android 13+ ya muestra su aviso
+    }
+
     private void deshacer() {
+        if (soloLectura) { aviso("Toca ✏️ para editar"); return; }
         Cambio c = pilaDeshacer.pollLast();
         if (c == null) { aviso("Nada que deshacer"); return; }
         reemplazar(c.inicio, c.despues.length(), c.antes);
@@ -1189,6 +1236,7 @@ public class MainActivity extends Activity {
     }
 
     private void rehacer() {
+        if (soloLectura) { aviso("Toca ✏️ para editar"); return; }
         Cambio c = pilaRehacer.pollLast();
         if (c == null) { aviso("Nada que rehacer"); return; }
         reemplazar(c.inicio, c.antes.length(), c.despues);
@@ -1230,6 +1278,7 @@ public class MainActivity extends Activity {
         barraBuscar.setVisibility(View.GONE);
         contador.setText("");
         editor.requestFocus();
+        if (soloLectura) ocultarTeclado();
     }
 
     private void quitarResaltado() {
